@@ -132,7 +132,13 @@ def train(args):
     accelerator = Accelerator(mixed_precision='bf16', gradient_accumulation_steps=args.gradient_accumulation_steps) 
 
     if accelerator.is_main_process:
-        wandb.init(project = args.experiment_name, config=args, dir=args.log_dir, mode="offline")
+        try:
+            import swanlab
+            swanlab.init(project=args.swanlab_project, experiment_name=args.experiment_name, config=vars(args))
+            swanlab.sync_wandb()
+        except Exception as e:
+            print(f'swanlab sync unavailable, falling back to offline wandb only: {e}')
+        wandb.init(project = args.experiment_name, config=vars(args), dir=args.log_dir, mode="offline")
     
     accelerator.print(f'args:\n{args}')
 
@@ -274,6 +280,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Args of sft')
     # Experiment Args
     parser.add_argument('--experiment_name', type=str,default='sft_stage1')
+    parser.add_argument('--swanlab_project', type=str,default='HuatuoGPT-o1')
 
     # Model Args
     parser.add_argument('--model_path', required=True, type=str)
