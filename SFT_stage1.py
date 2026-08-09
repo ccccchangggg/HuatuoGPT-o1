@@ -146,14 +146,29 @@ def train(args):
     # open gradient checkpointing
     model.gradient_checkpointing_enable()
 
+    if args.use_lora:
+        from peft import LoraConfig, get_peft_model
+        lora_config = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            target_modules=args.lora_target_modules.split(','),
+            bias='none',
+            task_type='CAUSAL_LM',
+        )
+        model = get_peft_model(model, lora_config)
+        # gradient checkpointing 下冻结主干时，需让输入携带梯度，否则反传链路断开
+        model.enable_input_require_grads()
+        model.print_trainable_parameters()
+
     no_decay = ["bias", "LayerNorm.weight"]
     optimizer_grouped_parameters = [
         {
-            "params": [p for n, p in model.named_parameters() if not any(nd in n for nd in no_decay)],
+            "params": [p for n, p in model.named_parameters() if p.requires_grad and not any(nd in n for nd in no_decay)],
             "weight_decay": args.weight_decay,
         },
         {
-            "params": [p for n, p in model.named_parameters() if any(nd in n for nd in no_decay)],
+            "params": [p for n, p in model.named_parameters() if p.requires_grad and any(nd in n for nd in no_decay)],
             "weight_decay": 0.0,
         },
     ]
@@ -278,6 +293,13 @@ if __name__ == '__main__':
     parser.add_argument('--learning_rate', default=5e-6, type=float)
     parser.add_argument('--warmup_rates', default=0.05, type=float)
     parser.add_argument('--n_epochs', default=3, type=int)
+
+    # LoRA Args (--use_lora 不开启时训练行为与原版完全一致)
+    parser.add_argument('--use_lora', action='store_true')
+    parser.add_argument('--lora_r', default=16, type=int)
+    parser.add_argument('--lora_alpha', default=32, type=int)
+    parser.add_argument('--lora_dropout', default=0.05, type=float)
+    parser.add_argument('--lora_target_modules', default='q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj', type=str)
 
     # Other Args
     parser.add_argument('--seed', default=42, type=int)
