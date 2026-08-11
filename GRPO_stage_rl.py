@@ -115,6 +115,9 @@ def main():
     # leave no room for another 6GB model beside the policy.
     p.add_argument('--verifier_device', default='cuda:1')
     p.add_argument('--use_vllm', action='store_true')
+    # 'colocate' (the TRL default) starts a second vLLM inside the training
+    # process, which the policy + verifier leave no room for on one card.
+    p.add_argument('--vllm_mode', default='server')
     p.add_argument('--vllm_server_port', default=28036, type=int)
     args = p.parse_args()
 
@@ -164,6 +167,7 @@ def main():
         bf16=True,
         gradient_checkpointing=True,
         use_vllm=args.use_vllm,
+        vllm_mode=args.vllm_mode,
         vllm_server_port=args.vllm_server_port,
         log_completions=True,
         report_to=report_to,
