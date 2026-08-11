@@ -111,6 +111,9 @@ def main():
     p.add_argument('--gradient_accumulation_steps', default=4, type=int)
     p.add_argument('--max_steps', default=20, type=int)
     p.add_argument('--format_bonus', default=0.2, type=float)
+    # Keep the verifier off the training GPU: the 151k-vocab logits in the loss
+    # leave no room for another 6GB model beside the policy.
+    p.add_argument('--verifier_device', default='cuda:1')
     p.add_argument('--use_vllm', action='store_true')
     p.add_argument('--vllm_server_port', default=28036, type=int)
     args = p.parse_args()
@@ -136,7 +139,7 @@ def main():
     print('loading verifier...')
     verifier = AutoModelForSequenceClassification.from_pretrained(
         args.verifier_path, num_labels=2, torch_dtype=torch.bfloat16, attn_implementation='sdpa',
-    ).eval().cuda()
+    ).eval().to(args.verifier_device)
     verifier_tok = AutoTokenizer.from_pretrained(args.verifier_path)
     if verifier_tok.pad_token is None:
         verifier_tok.pad_token = verifier_tok.eos_token
