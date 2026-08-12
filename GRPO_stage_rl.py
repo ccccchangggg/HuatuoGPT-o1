@@ -132,6 +132,7 @@ def main():
     # Keep the verifier off the training GPU: the 151k-vocab logits in the loss
     # leave no room for another 6GB model beside the policy.
     p.add_argument('--verifier_device', default='cuda:1')
+    p.add_argument('--model_dtype', default='bfloat16', help='policy dtype; fp32 doubles an already tight budget')
     p.add_argument('--use_vllm', action='store_true')
     # 'colocate' (the TRL default) starts a second vLLM inside the training
     # process, which the policy + verifier leave no room for on one card.
@@ -170,6 +171,7 @@ def main():
     reward_fn = build_reward_fn(verifier, verifier_tok, args.format_bonus, max_len=4000)
 
     config = GRPOConfig(
+        model_init_kwargs={'dtype': args.model_dtype},
         output_dir=os.path.join(args.output_dir, args.experiment_name),
         run_name=args.experiment_name,
         learning_rate=args.learning_rate,
