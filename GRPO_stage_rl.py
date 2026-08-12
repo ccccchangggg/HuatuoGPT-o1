@@ -128,6 +128,8 @@ def main():
     p.add_argument('--per_device_train_batch_size', default=4, type=int)
     p.add_argument('--gradient_accumulation_steps', default=4, type=int)
     p.add_argument('--max_steps', default=20, type=int)
+    p.add_argument('--save_steps', default=25, type=int, help='frequent enough that a crash costs one interval, not the run')
+    p.add_argument('--save_total_limit', default=3, type=int)
     p.add_argument('--format_bonus', default=0.2, type=float)
     # Keep the verifier off the training GPU: the 151k-vocab logits in the loss
     # leave no room for another 6GB model beside the policy.
@@ -183,7 +185,8 @@ def main():
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         max_steps=args.max_steps,
         logging_steps=1,
-        save_steps=max(args.max_steps // 2, 1),
+        save_steps=args.save_steps,
+        save_total_limit=args.save_total_limit,
         bf16=True,
         gradient_checkpointing=True,
         use_vllm=args.use_vllm,
