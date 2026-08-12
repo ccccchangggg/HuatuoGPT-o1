@@ -30,6 +30,24 @@ VERIFIER_PROMPT = """<Model Response>
 Your task is to evaluate the model response by comparing it to the reference answer. If the model response is correct and aligns with the reference answer, output "True" . If it is incorrect or fails to select the correct option (if options are provided), output "False" . {}"""
 
 
+def patch_pynccl_device_index():
+    """vLLM binds its NCCL communicator to the device object it is handed and
+    later asserts tensor.device equals it. TRL passes accelerator.device, which
+    is an index-less 'cuda' in a single-process run, so the assert fails against
+    the 'cuda:0' tensor vLLM allocates itself.
+    """
+    from vllm.distributed.device_communicators import pynccl
+
+    original = pynccl.PyNcclCommunicator.__init__
+
+    def with_device_index(self, group, device, *args, **kwargs):
+        if isinstance(device, torch.device) and device.type == 'cuda' and device.index is None:
+            device = torch.device('cuda', torch.cuda.current_device())
+        return original(self, group, device, *args, **kwargs)
+
+    pynccl.PyNcclCommunicator.__init__ = with_device_index
+
+
 def extract_final_answer(text):
     """Qwen3 native format: everything after the closing think tag."""
     if '</think>' in text:
@@ -172,6 +190,9 @@ def main():
         log_completions=True,
         report_to=report_to,
     )
+
+    if args.use_vllm:
+        patch_pynccl_device_index()
 
     trainer = GRPOTrainer(
         model=args.model_path,
