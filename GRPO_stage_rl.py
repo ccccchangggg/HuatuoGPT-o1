@@ -76,7 +76,12 @@ def extract_final_answer(text):
     return text.strip()
 
 
-def load_problems(path, max_answer_len, seed):
+# 近半数采样撞上长度上限后被截断打分，截断率与奖励的相关系数达 -0.543 —— 奖励里
+# 混进了"有没有写完"的信号。除了放宽长度上限，也直接要求模型把推理写得紧凑些。
+CONCISE_HINT = '\n\nKeep your reasoning focused and concise, then give your final answer.'
+
+
+def load_problems(path, max_answer_len, seed, concise_hint=False):
     """读取 medical-o1-verifiable-problem，转成 TRL 要的数据格式。
 
     这份数据每条是 {开放式可验证问题, 标准答案}，标准答案是短实体
@@ -94,6 +99,8 @@ def load_problems(path, max_answer_len, seed):
         # 标准答案过长或为空时，验证器的判断会变成噪声，这类样本直接丢弃。
         if not q or not a or len(a) > max_answer_len:
             continue
+        if concise_hint:
+            q = q + CONCISE_HINT
         kept.append({'prompt': [{'role': 'user', 'content': q}], 'answer': a})
     random.Random(seed).shuffle(kept)
     print(f'problems: {len(data)} -> {len(kept)} after filtering')
@@ -158,9 +165,13 @@ def main():
     p.add_argument('--lora_r', default=16, type=int)
     p.add_argument('--lora_alpha', default=32, type=int)
     p.add_argument('--lora_target_modules', default='q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj')
-    # 【最容易踩的坑】RL 的学习率要比 SFT 低 1~2 个数量级。SFT 用 1e-4，这里用 5e-6，
-    # 差 20 倍。用 SFT 的学习率跑 RL，几十步内策略就会崩坏成重复片段。
-    p.add_argument('--learning_rate', default=5e-6, type=float)
+    # RL 学习率要比 SFT 低，但别低过头：首轮 5e-6 跑完 200 步，裁剪触发率 8.6e-5、
+    # KL 仅 6e-4、熵与生成长度纹丝不动 —— 策略等于被冻住，奖励曲线自然是平的。
+    # 2e-5 是在"离不稳定还有裕度"的前提下把步子迈开；仍远低于 SFT 的 1e-4。
+    p.add_argument('--learning_rate', default=2e-5, type=float)
+    # 首轮第 29 步出现过 grad_norm 24620 / KL 6559 的单步爆炸，加裁剪兜底。
+    p.add_argument('--max_grad_norm', default=1.0, type=float)
+    p.add_argument('--concise_hint', action='store_true', help='要求模型紧凑推理，降低截断率')
     # ---------- GRPO ----------
     # 每道题采样几条。GRPO 用组内奖励的差异算优势，太小（<4）优势估计噪声大。
     p.add_argument('--num_generations', default=8, type=int)
@@ -200,7 +211,7 @@ def main():
         print(f'swanlab unavailable, metrics stay local: {e}')
         report_to = 'none'
 
-    problems = load_problems(args.data_path, args.max_answer_len, args.seed)
+    problems = load_problems(args.data_path, args.max_answer_len, args.seed, args.concise_hint)
     # 先切走留出集，再从剩下的取训练集，确保两者绝不重叠。
     held_out, problems = problems[:args.n_eval], problems[args.n_eval:]
     if held_out:
@@ -229,6 +240,7 @@ def main():
         output_dir=os.path.join(args.output_dir, args.experiment_name),
         run_name=args.experiment_name,
         learning_rate=args.learning_rate,
+        max_grad_norm=args.max_grad_norm,
         num_generations=args.num_generations,
         max_completion_length=args.max_completion_length,
         temperature=args.temperature,
