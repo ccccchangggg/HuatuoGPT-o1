@@ -107,18 +107,37 @@ def load_problems(path, max_answer_len, seed, concise_hint=False):
     return kept
 
 
-def build_reward_fn(verifier, verifier_tok, format_bonus, max_len):
-    """构造奖励函数——这是整个 RL 的核心，决定模型往哪个方向优化。
+def completion_texts(completions):
+    """TRL 传入的是对话格式（每条为消息列表），取出纯文本。"""
+    return [c[0]['content'] if isinstance(c, (list, tuple)) else c for c in completions]
 
-    奖励 = 正确性(验证器给的概率, 0~1) + 格式分(推理完整则 +format_bonus)
+
+def split_think(text):
+    """拆成 (推理段, 最终答案)。没有闭合 think 标签时推理段为空。"""
+    if '</think>' in text:
+        head, _, tail = text.partition('</think>')
+        return head.replace('<think>', '').strip(), tail.strip()
+    return '', text.strip()
+
+
+# 实测发现验证器对"正确的废话"很宽容：一条没点名病原体、只说"可能是某种病毒"
+# 的回答拿到了 0.95 分。这些限定词用来度量答案的模糊程度，密度过高即扣分。
+HEDGE_WORDS = ('possibly', 'perhaps', 'maybe', 'might be', 'could be', 'may be',
+               'i am not sure', 'not certain', 'unclear', 'hard to say',
+               'consult a', 'see a doctor', 'seek medical', 'it depends')
+
+
+def build_correctness_fn(verifier, verifier_tok, threshold, max_len):
+    """第一层：答案正确性。返回 0/1，实际分值由 reward_weights 决定。
+
+    用阈值判定而非直接取概率：验证器输出高度饱和（实测 44.8% 落在 <0.25、
+    41% 落在 >0.85，中间地带仅 14%），连续值并不比阈值细腻；
+    而阈值调高一点可以挡掉部分"沾边但没答到点上"的回答。
     """
     device = next(verifier.parameters()).device
 
-    def medical_correctness(completions, answer, **kwargs):
-        # TRL 传进来的 completions 是对话格式（每条是消息列表），取出纯文本。
-        # answer 来自数据集的同名列，与 completions 一一对应。
-        texts = [c[0]['content'] if isinstance(c, list) else c for c in completions]
-        finals = [extract_final_answer(t) for t in texts]
+    def answer_correctness(completions, answer, **kwargs):
+        finals = [split_think(t)[1] for t in completion_texts(completions)]
         batch = [
             VERIFIER_PROMPT.format(f if f else 'I do not know the answer.', gt, verifier_tok.eos_token)
             for f, gt in zip(finals, answer)
@@ -128,20 +147,68 @@ def build_reward_fn(verifier, verifier_tok, format_bonus, max_len):
             max_length=max_len, padding=True, truncation=True,
         ).to(device)
         with torch.no_grad():
-            # 取第 1 类（"回答正确"）的概率作为连续奖励，比 0/1 硬判断的信号更平滑。
             probs = F.softmax(verifier(**enc).logits, dim=-1)[:, 1]
+        return [1.0 if float(p) > threshold else 0.0 for p in probs]
 
-        rewards = []
-        for i, (text, final) in enumerate(zip(texts, finals)):
-            r = float(probs[i])
-            # 格式不合规时给"少加分"而不是"清零"：训练早期格式尚未稳定，
-            # 一律清零会让整组奖励都是 0，组内没有差异就没有梯度可学。
-            if '</think>' in text and final:
-                r += format_bonus
-            rewards.append(r)
-        return rewards
+    return answer_correctness
 
-    return medical_correctness
+
+def build_completeness_fn(min_think_chars, max_think_chars):
+    """第二层：推理质量，三个等权子项，返回 0~1。
+
+    刻意避开"数步骤词/数句子"这类做法——任何可数的表面特征都会在几十步内
+    退化成模板填充。这里三项都要么是结构事实，要么直接针对已知的 hack 路径。
+    """
+
+    def reasoning_completeness(completions, **kwargs):
+        out = []
+        for text in completion_texts(completions):
+            think, final = split_think(text)
+            score = 0.0
+            # (1) 结构完整：推理有始有终，且后面确实给出了答案
+            if think and final:
+                score += 1 / 3
+            # (2) 推理充分：长度落在合理区间。过短说明跳步，过长多是绕圈子
+            if min_think_chars <= len(think) <= max_think_chars:
+                score += 1 / 3
+            # (3) 答案明确：模糊限定词不超过一个，避免"正确的废话"拿高分
+            if final:
+                low = final.lower()
+                if sum(low.count(w) for w in HEDGE_WORDS) <= 1:
+                    score += 1 / 3
+            out.append(score)
+        return out
+
+    return reasoning_completeness
+
+
+def format_compliance(completions, **kwargs):
+    """第三层：格式规范。返回 0/1。"""
+    out = []
+    for text in completion_texts(completions):
+        think, final = split_think(text)
+        # 恰好一对 think 标签、推理非空、答案非空
+        ok = text.count('</think>') == 1 and bool(think) and bool(final)
+        out.append(1.0 if ok else 0.0)
+    return out
+
+
+def build_length_penalty_fn(tokenizer, budget_tokens, per_tokens, cap_units):
+    """第四层：长度惩罚。超出预算后每 per_tokens 个 token 扣 1 个单位，负值。
+
+    实际扣分 = 单位数 × 该项的 reward_weight。设上限是为了避免个别超长样本
+    产生极端负值，把整组的标准化优势压垮。
+    """
+
+    def length_penalty(completions, **kwargs):
+        out = []
+        for text in completion_texts(completions):
+            n = len(tokenizer.encode(text, add_special_tokens=False))
+            over = max(0, n - budget_tokens)
+            out.append(-min(over / per_tokens, cap_units))
+        return out
+
+    return length_penalty
 
 
 def main():
@@ -187,7 +254,22 @@ def main():
     p.add_argument('--max_steps', default=20, type=int)
     p.add_argument('--save_steps', default=25, type=int, help='frequent enough that a crash costs one interval, not the run')
     p.add_argument('--save_total_limit', default=3, type=int)
-    p.add_argument('--format_bonus', default=0.2, type=float)
+    # ---------- 分层奖励 ----------
+    # 注意：GRPO 会做组内标准化(scale_rewards='group')，所以绝对分值无意义，
+    # 起作用的是各层之间的相对权重。四层分别记录到 rewards/<函数名>/mean，
+    # 训练中可实时观察是哪一层在推动总奖励上涨 —— 若正确性不动而其余在涨，
+    # 就是 reward hacking 的直接证据。
+    p.add_argument('--w_correct', default=10.0, type=float, help='答案正确性权重')
+    p.add_argument('--w_complete', default=5.0, type=float, help='推理质量权重(建议先设 0~2 观察)')
+    p.add_argument('--w_format', default=1.0, type=float, help='格式规范权重')
+    p.add_argument('--w_length', default=0.5, type=float, help='长度惩罚权重(每超 per_tokens 扣这么多)')
+    p.add_argument('--correct_threshold', default=0.5, type=float,
+                   help='验证器概率超过它才算答对；调高可挡掉"沾边但没答到点上"的回答')
+    p.add_argument('--min_think_chars', default=200, type=int)
+    p.add_argument('--max_think_chars', default=6000, type=int)
+    p.add_argument('--length_budget_tokens', default=1600, type=int, help='不扣分的长度预算')
+    p.add_argument('--length_per_tokens', default=100, type=int, help='每超这么多 token 扣一个单位')
+    p.add_argument('--length_cap_units', default=6.0, type=float, help='惩罚单位上限，防极端值压垮整组')
     # 验证器要放在训练卡之外：损失计算里 151k 词表的 logits 张量极占显存，
     # 同卡再塞一个 6GB 模型会在 entropy 计算处 OOM。
     p.add_argument('--verifier_device', default='cuda:1')
@@ -233,13 +315,22 @@ def main():
     if getattr(verifier.config, 'pad_token_id', None) is None:
         verifier.config.pad_token_id = verifier_tok.pad_token_id
 
-    reward_fn = build_reward_fn(verifier, verifier_tok, args.format_bonus, max_len=4000)
+    policy_tok = AutoTokenizer.from_pretrained(args.model_path)
+    reward_funcs = [
+        build_correctness_fn(verifier, verifier_tok, args.correct_threshold, max_len=4000),
+        build_completeness_fn(args.min_think_chars, args.max_think_chars),
+        format_compliance,
+        build_length_penalty_fn(policy_tok, args.length_budget_tokens,
+                                args.length_per_tokens, args.length_cap_units),
+    ]
+    reward_weights = [args.w_correct, args.w_complete, args.w_format, args.w_length]
 
     config = GRPOConfig(
         model_init_kwargs={'dtype': args.model_dtype},
         output_dir=os.path.join(args.output_dir, args.experiment_name),
         run_name=args.experiment_name,
         learning_rate=args.learning_rate,
+        reward_weights=reward_weights,
         max_grad_norm=args.max_grad_norm,
         num_generations=args.num_generations,
         max_completion_length=args.max_completion_length,
@@ -271,7 +362,7 @@ def main():
     # 在这台 48GB×2 的机器上，这基本是能否跑起来的分水岭。
     trainer = GRPOTrainer(
         model=args.model_path,
-        reward_funcs=[reward_fn],
+        reward_funcs=reward_funcs,
         args=config,
         train_dataset=train_dataset,
         peft_config=LoraConfig(
