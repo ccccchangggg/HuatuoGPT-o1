@@ -27,7 +27,7 @@ import torch
 import torch.nn.functional as F
 from datasets import Dataset
 from peft import LoraConfig
-from transformers import AutoModelForSequenceClassification, AutoTokenizer
+from transformers import AutoModelForSequenceClassification, AutoTokenizer, TrainerCallback
 from trl import GRPOConfig, GRPOTrainer
 
 # 官方 medical_o1_verifier_3B 的输入模板（与原项目 ppo_utils 中的写法保持一致）。
@@ -211,6 +211,108 @@ def build_length_penalty_fn(tokenizer, budget_tokens, per_tokens, cap_units):
     return length_penalty
 
 
+class RewardTap:
+    """在奖励函数外面套一层，把每层的原始打分记下来。
+
+    TRL 的评分函数只返回标准化后的 advantages，拿不到原始奖励，
+    而动态采样要按组内原始方差决定丢弃与否，所以必须自己截留一份。
+    保留 __name__ 是因为 TRL 用它给指标命名（rewards/<函数名>/mean）。
+    """
+
+    def __init__(self):
+        self.buffer = []
+
+    def wrap(self, fn, weight):
+        def wrapped(*args, **kwargs):
+            scores = fn(*args, **kwargs)
+            self.buffer.append((weight, list(scores)))
+            return scores
+        wrapped.__name__ = getattr(fn, '__name__', 'reward')
+        return wrapped
+
+    def pop_weighted_total(self):
+        """取出本批次的加权总奖励，并清空缓冲。"""
+        if not self.buffer:
+            return None
+        n = len(self.buffer[0][1])
+        total = [0.0] * n
+        for weight, scores in self.buffer:
+            if len(scores) != n:
+                self.buffer.clear()
+                return None
+            for i, v in enumerate(scores):
+                total[i] += weight * v
+        self.buffer.clear()
+        return total
+
+
+class DynamicSamplingGRPOTrainer(GRPOTrainer):
+    """DAPO 的动态采样：组内奖励方差过小的组不参与回传。
+
+    方差趋近 0 的组有两种：全对和全错。它们的优势恒为 0，白占算力
+    （v2 实测占 60.6%）。更麻烦的是方差极小但非 0 的组——TRL 的优势要除以
+    (std + 1e-4)，std 很小时会把噪声级的差异放大成巨大的优势，是有害信号。
+    这里把这两类组的优势直接置零，等价于把它们排除出本次反向传播。
+    """
+
+    def __init__(self, *args, reward_tap=None, std_threshold=0.01, **kwargs):
+        self._tap = reward_tap
+        self._std_threshold = std_threshold
+        self._dropped_frac = 0.0
+        super().__init__(*args, **kwargs)
+
+    def _generate_and_score_completions(self, inputs):
+        output = super()._generate_and_score_completions(inputs)
+        advantages = output.get('advantages')
+        totals = self._tap.pop_weighted_total() if self._tap else None
+        if advantages is None or totals is None:
+            return output
+
+        g = self.num_generations
+        if len(totals) != advantages.numel() or advantages.numel() % g:
+            return output
+
+        rewards = torch.tensor(totals, dtype=torch.float32).view(-1, g)
+        drop = rewards.std(dim=1, unbiased=False) < self._std_threshold
+        self._dropped_frac = drop.float().mean().item()
+        if drop.any():
+            keep = (~drop).to(advantages.dtype).repeat_interleave(g).to(advantages.device)
+            output['advantages'] = advantages * keep
+        return output
+
+    def log(self, logs, *args, **kwargs):
+        logs['dynamic_sampling/dropped_group_frac'] = self._dropped_frac
+        logs['dynamic_sampling/beta'] = float(self.beta)
+        return super().log(logs, *args, **kwargs)
+
+
+class AdaptiveBetaCallback(TrainerCallback):
+    """按 KL 实测值调整惩罚系数：偏离过大就收紧，过小就放开探索空间。"""
+
+    def __init__(self, trainer, high_kl, high_beta, low_kl, low_beta):
+        self.trainer = trainer
+        self.high_kl, self.high_beta = high_kl, high_beta
+        self.low_kl, self.low_beta = low_kl, low_beta
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if not logs or 'kl' not in logs:
+            return
+        try:
+            kl = float(logs['kl'])
+        except (TypeError, ValueError):
+            return
+        if kl > self.high_kl:
+            target = self.high_beta
+        elif kl < self.low_kl:
+            target = self.low_beta
+        else:
+            return
+        if target != self.trainer.beta:
+            print('[adaptive beta] KL=%.4g -> beta %.4g => %.4g' % (kl, self.trainer.beta, target), flush=True)
+            self.trainer.beta = target
+            self.trainer.args.beta = target
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--model_path', required=True)
@@ -246,9 +348,23 @@ def main():
     # 温度必须够高：组内 G 条回答如果几乎一样，奖励标准差为 0，优势全为 0，学不到东西。
     # 训练日志里的 frac_reward_zero_std 就是监控这件事的指标，应当接近 0。
     p.add_argument('--temperature', default=1.0, type=float)
-    # KL 惩罚系数，约束新策略别偏离原始 Qwen3 太远。调低给探索空间，但要盯着 KL 曲线，
-    # 一旦发散说明策略在崩坏。
+    # KL 惩罚系数初值，约束新策略别偏离原始 Qwen3 太远。开启自适应后会被动态调整。
     p.add_argument('--beta', default=0.02, type=float)
+    # DAPO Clip-Higher：上下界解耦。上界放宽给低概率 token 更多上升空间（缓解熵坍缩），
+    # 下界收紧限制单步下压幅度。注意这个裁剪作用于新旧策略的概率比，不是直接裁 KL。
+    p.add_argument('--epsilon', default=0.15, type=float, help='负向(下界)裁剪')
+    p.add_argument('--epsilon_high', default=0.25, type=float, help='正向(上界)裁剪')
+    # 动态采样：组内奖励方差低于此值的组不参与回传
+    p.add_argument('--std_threshold', default=0.01, type=float)
+    # 自适应 beta：按 KL 实测值在两档之间切换
+    p.add_argument('--adaptive_beta', action='store_true')
+    p.add_argument('--kl_high', default=0.5, type=float)
+    p.add_argument('--beta_high', default=0.05, type=float)
+    p.add_argument('--kl_low', default=0.1, type=float)
+    p.add_argument('--beta_low', default=0.01, type=float)
+    # 学习率调度：warmup 爬到峰值后 cosine 衰减到 min_lr
+    p.add_argument('--warmup_ratio', default=0.08, type=float, help='预热步数占总步数比例(建议 5%~10%)')
+    p.add_argument('--min_lr', default=1e-7, type=float)
     p.add_argument('--per_device_train_batch_size', default=4, type=int)
     p.add_argument('--gradient_accumulation_steps', default=4, type=int)
     p.add_argument('--max_steps', default=20, type=int)
@@ -316,7 +432,7 @@ def main():
         verifier.config.pad_token_id = verifier_tok.pad_token_id
 
     policy_tok = AutoTokenizer.from_pretrained(args.model_path)
-    reward_funcs = [
+    raw_funcs = [
         build_correctness_fn(verifier, verifier_tok, args.correct_threshold, max_len=4000),
         build_completeness_fn(args.min_think_chars, args.max_think_chars),
         format_compliance,
@@ -324,6 +440,8 @@ def main():
                                 args.length_per_tokens, args.length_cap_units),
     ]
     reward_weights = [args.w_correct, args.w_complete, args.w_format, args.w_length]
+    tap = RewardTap()
+    reward_funcs = [tap.wrap(f, w) for f, w in zip(raw_funcs, reward_weights)]
 
     config = GRPOConfig(
         model_init_kwargs={'dtype': args.model_dtype},
@@ -336,6 +454,11 @@ def main():
         max_completion_length=args.max_completion_length,
         temperature=args.temperature,
         beta=args.beta,
+        epsilon=args.epsilon,
+        epsilon_high=args.epsilon_high,
+        warmup_steps=max(1, int(args.max_steps * args.warmup_ratio)),
+        lr_scheduler_type='cosine_with_min_lr',
+        lr_scheduler_kwargs={'min_lr': args.min_lr},
         # 注意：per_device_train_batch_size × gradient_accumulation_steps 必须能被
         # num_generations 整除，否则一组采样会被拆散到不同的优化步里。
         per_device_train_batch_size=args.per_device_train_batch_size,
@@ -360,7 +483,9 @@ def main():
     # GRPO 算 KL 惩罚需要一个冻结的参考策略。全参数训练要额外常驻一份 16GB 的模型
     # 副本；用 LoRA 只需临时关掉适配器前向一次，就得到原始策略的输出，零额外显存。
     # 在这台 48GB×2 的机器上，这基本是能否跑起来的分水岭。
-    trainer = GRPOTrainer(
+    trainer = DynamicSamplingGRPOTrainer(
+        reward_tap=tap,
+        std_threshold=args.std_threshold,
         model=args.model_path,
         reward_funcs=reward_funcs,
         args=config,
@@ -376,6 +501,10 @@ def main():
             task_type='CAUSAL_LM',
         ),
     )
+    if args.adaptive_beta:
+        trainer.add_callback(AdaptiveBetaCallback(
+            trainer, args.kl_high, args.beta_high, args.kl_low, args.beta_low))
+
     trainer.train()
     trainer.save_model(os.path.join(args.output_dir, args.experiment_name, 'final'))
     print('GRPO_DONE')
