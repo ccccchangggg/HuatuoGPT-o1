@@ -16,6 +16,12 @@ PPO 需要额外训练一个价值网络(critic)来估计基线；GRPO 改为对
 【整体流程】
 一步训练 = 取若干道题 → vLLM 为每道题生成 G 条回答 → 验证器给每条打分 →
 组内标准化得到优势 → 更新 LoRA 参数（同时用 KL 惩罚约束别偏离原模型太远）
+
+【单卡 / 多卡】
+单卡跑法不变（直接 python 本脚本，验证器用 --verifier_device 放另一张卡）。
+多卡走 accelerate launch，需要额外两件事，见 runs/scripts/run_v3_cw.sh：
+  · --verifier_url 指向独立的验证器服务，避免每个 rank 各加载一份 3B 模型；
+  · 动态采样的分组判定改在 gather 后的全局序上做（本地切片会把组切碎，见下面注释）。
 """
 import argparse
 import json
@@ -29,6 +35,15 @@ from datasets import Dataset
 from peft import LoraConfig
 from transformers import AutoModelForSequenceClassification, AutoTokenizer, TrainerCallback
 from trl import GRPOConfig, GRPOTrainer
+
+# accelerate / torchrun 会给每个进程注入 RANK。多卡下"建实验、落盘、打印"这三件事
+# 必须只做一次，否则 SwanLab 会多出 N-1 条重复实验、held_out.json 被并发覆写。
+IS_MAIN = int(os.environ.get('RANK', '0')) == 0
+
+
+def log_main(*a):
+    if IS_MAIN:
+        print(*a, flush=True)
 
 # 官方 medical_o1_verifier_3B 的输入模板（与原项目 ppo_utils 中的写法保持一致）。
 # 验证器是个二分类模型：把"模型回答"和"标准答案"填进这个模板，它输出两个 logit，
@@ -103,7 +118,7 @@ def load_problems(path, max_answer_len, seed, concise_hint=False):
             q = q + CONCISE_HINT
         kept.append({'prompt': [{'role': 'user', 'content': q}], 'answer': a})
     random.Random(seed).shuffle(kept)
-    print(f'problems: {len(data)} -> {len(kept)} after filtering')
+    log_main(f'problems: {len(data)} -> {len(kept)} after filtering')
     return kept
 
 
@@ -149,6 +164,38 @@ def build_correctness_fn(verifier, verifier_tok, threshold, max_len):
         with torch.no_grad():
             probs = F.softmax(verifier(**enc).logits, dim=-1)[:, 1]
         return [1.0 if float(p) > threshold else 0.0 for p in probs]
+
+    return answer_correctness
+
+
+def build_remote_correctness_fn(url, threshold, timeout=900, retries=3):
+    """同一层奖励，但打分交给独立的验证器服务（见 runs/scripts/verifier_server.py）。
+
+    多卡训练时每个 rank 都会执行奖励函数，若在进程内加载验证器就是 N x 6GB —— 24GB
+    的卡上放完 16.4GB 的策略权重后根本放不下第二个模型。做成服务还有两个附带好处：
+    只占一张卡的显存、以及所有 rank 的请求能在服务端按长度排序凑大 batch。
+
+    这里刻意让失败直接抛异常而不是返回 0 分：静默的全 0 奖励会让优势恒为 0、
+    梯度消失，而日志上一切正常 —— 正是本项目 v1 踩过的那类坑。
+    """
+    import urllib.error
+    import urllib.request
+
+    def answer_correctness(completions, answer, **kwargs):
+        finals = [split_think(t)[1] or 'I do not know the answer.'
+                  for t in completion_texts(completions)]
+        payload = json.dumps({'responses': finals, 'answers': list(answer)}).encode()
+        last = None
+        for _ in range(retries):
+            try:
+                req = urllib.request.Request(
+                    url, data=payload, headers={'Content-Type': 'application/json'})
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    probs = json.loads(r.read().decode())['probs']
+                return [1.0 if float(p) > threshold else 0.0 for p in probs]
+            except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+                last = e
+        raise RuntimeError(f'verifier service {url} unreachable: {last}')
 
     return answer_correctness
 
@@ -268,16 +315,30 @@ class DynamicSamplingGRPOTrainer(GRPOTrainer):
         if advantages is None or totals is None:
             return output
 
-        g = self.num_generations
-        if len(totals) != advantages.numel() or advantages.numel() % g:
+        n_local = advantages.numel()
+        if len(totals) != n_local:
             return output
 
-        rewards = torch.tensor(totals, dtype=torch.float32).view(-1, g)
-        drop = rewards.std(dim=1, unbiased=False) < self._std_threshold
+        # 【多卡下这里必须先拼回全局序】TRL 的奖励函数只在本 rank 的切片上执行，
+        # 而分组(每 G 条一组)定义在 gather 之后的全局序上。本地切片长度不是 G 的
+        # 整数倍时（例如每步 48 条分给 4 个进程，每个 12 条而 G=8），组会跨 rank 断开，
+        # 旧写法只能整段跳过 —— 动态采样静默失效，dropped_group_frac 恒为 0.00，
+        # 看起来像"没有退化组"，实际是这个功能根本没跑。
+        # 拼回全局还有个附带好处：dropped_group_frac 变成全局统计量，而不是各报各的。
+        local = torch.tensor(totals, dtype=torch.float32, device=advantages.device)
+        rewards = self.accelerator.gather(local) if self.accelerator.num_processes > 1 else local
+
+        g = self.num_generations
+        if rewards.numel() % g:
+            return output
+
+        drop = rewards.view(-1, g).std(dim=1, unbiased=False) < self._std_threshold
         self._dropped_frac = drop.float().mean().item()
         if drop.any():
-            keep = (~drop).to(advantages.dtype).repeat_interleave(g).to(advantages.device)
-            output['advantages'] = advantages * keep
+            keep = (~drop).to(advantages.dtype).repeat_interleave(g)
+            # gather 按 rank 顺序拼接，且各 rank 切片等长，所以按本 rank 的偏移切回去。
+            start = self.accelerator.process_index * n_local
+            output['advantages'] = advantages * keep[start:start + n_local].to(advantages.device)
         return output
 
     def log(self, logs, *args, **kwargs):
@@ -287,7 +348,12 @@ class DynamicSamplingGRPOTrainer(GRPOTrainer):
 
 
 class AdaptiveBetaCallback(TrainerCallback):
-    """按 KL 实测值调整惩罚系数：偏离过大就收紧，过小就放开探索空间。"""
+    """按 KL 实测值调整惩罚系数：偏离过大就收紧，过小就放开探索空间。
+
+    多卡下这个回调在每个 rank 上都会触发，但 logs['kl'] 是 TRL 用 gather_for_metrics
+    归约过的，各 rank 数值一致 —— 所以 beta 会在所有 rank 上同步走到同一档，
+    不需要额外的广播。若哪天 TRL 改成只在主进程填这个字段，这里就必须加广播。
+    """
 
     def __init__(self, trainer, high_kl, high_beta, low_kl, low_beta):
         self.trainer = trainer
@@ -326,6 +392,9 @@ def main():
     # 留出一批训练中完全不用的题目。GRPO 很容易 reward hacking（学会骗验证器而非
     # 真的答对），必须靠这批题验证：训练奖励涨、留出集也涨才是真学到了。
     p.add_argument('--n_eval', default=0, type=int, help='held-out problems reserved from training')
+    # 难度预筛的产物（runs/scripts/prefilter_difficulty.py 生成）。给了它就用它当训练题池，
+    # held-out 切分仍然按 --data_path + --seed 决定，两边口径必须一致才不会泄漏。
+    p.add_argument('--train_pool_path', default='', help='pre-filtered training pool (json from prefilter_difficulty.py)')
     p.add_argument('--max_answer_len', default=120, type=int)
     p.add_argument('--seed', default=42, type=int)
     # ---------- LoRA ----------
@@ -365,7 +434,11 @@ def main():
     # 学习率调度：warmup 爬到峰值后 cosine 衰减到 min_lr
     p.add_argument('--warmup_ratio', default=0.08, type=float, help='预热步数占总步数比例(建议 5%~10%)')
     p.add_argument('--min_lr', default=1e-7, type=float)
+    # 24GB 卡上策略权重已占 16.4GB，per-device batch 每加 1，logits(seq x 151936)
+    # 的 fp32 中间量就多约 2.5GB —— 多卡请保持 1，靠 num_processes 放大全局 batch。
     p.add_argument('--per_device_train_batch_size', default=4, type=int)
+    p.add_argument('--dataloader_num_workers', default=2, type=int)
+    p.add_argument('--loss_type', default='', help='TRL loss_type; 留空用 TRL 默认值(便于与 v3 对齐)')
     p.add_argument('--gradient_accumulation_steps', default=4, type=int)
     p.add_argument('--max_steps', default=20, type=int)
     p.add_argument('--save_steps', default=25, type=int, help='frequent enough that a crash costs one interval, not the run')
@@ -389,6 +462,8 @@ def main():
     # 验证器要放在训练卡之外：损失计算里 151k 词表的 logits 张量极占显存，
     # 同卡再塞一个 6GB 模型会在 entropy 计算处 OOM。
     p.add_argument('--verifier_device', default='cuda:1')
+    # 给了 URL 就走独立验证器服务，训练进程一份模型都不加载（多卡必用）。
+    p.add_argument('--verifier_url', default='', help='verifier service endpoint, e.g. http://127.0.0.1:28040/score')
     # 不显式指定的话策略可能被加载成 fp32，光权重就吃 32GB。
     p.add_argument('--model_dtype', default='bfloat16', help='policy dtype; fp32 doubles an already tight budget')
     p.add_argument('--use_vllm', action='store_true')
@@ -400,40 +475,63 @@ def main():
 
     # SwanLab 通过劫持 wandb 的日志调用来转发指标，所以环境里必须装 wandb，
     # 否则实验页面能建出来但一个数值都收不到。
+    # report_to 必须在所有 rank 上取同一个值（Trainer 会校验各进程的参数一致性），
+    # 但 init 只能做一次 —— HF 的 WandbCallback 本身只在主进程真正写数据。
     try:
         import swanlab
-        swanlab.init(project=args.swanlab_project, experiment_name=args.experiment_name, config=vars(args))
-        swanlab.sync_wandb()
+        if IS_MAIN:
+            swanlab.init(project=args.swanlab_project, experiment_name=args.experiment_name,
+                         config=vars(args))
+            swanlab.sync_wandb()
         report_to = 'wandb'
     except Exception as e:
-        print(f'swanlab unavailable, metrics stay local: {e}')
+        log_main(f'swanlab unavailable, metrics stay local: {e}')
         report_to = 'none'
 
     problems = load_problems(args.data_path, args.max_answer_len, args.seed, args.concise_hint)
     # 先切走留出集，再从剩下的取训练集，确保两者绝不重叠。
     held_out, problems = problems[:args.n_eval], problems[args.n_eval:]
-    if held_out:
+    if held_out and IS_MAIN:
         os.makedirs(args.output_dir, exist_ok=True)
         with open(os.path.join(args.output_dir, 'held_out.json'), 'w') as f:
             json.dump(held_out, f, ensure_ascii=False)
-        print(f'held out {len(held_out)} problems for eval')
+        log_main(f'held out {len(held_out)} problems for eval')
+
+    if args.train_pool_path:
+        # 预筛题池是另一个进程、另一次采样的产物，不能假定它已经排除了 held-out：
+        # 这里按题面文本再兜一次底，泄漏一次就毁掉整轮评测的可信度。
+        with open(args.train_pool_path) as f:
+            pool = json.load(f)
+        banned = {h['prompt'][0]['content'] for h in held_out}
+        problems = [{'prompt': p['prompt'], 'answer': p['answer']}
+                    for p in pool if p['prompt'][0]['content'] not in banned]
+        log_main(f'train pool: {args.train_pool_path} -> {len(problems)} usable '
+                 f'({len(pool) - len(problems)} dropped as held-out)')
+        if len(problems) < args.n_train:
+            log_main(f'!! pool ({len(problems)}) < n_train ({args.n_train}), 训练会提前把题用完并重复采样')
     train_dataset = Dataset.from_list(problems[:args.n_train])
 
-    print('loading verifier...')
-    # num_labels=2 —— 验证器是"正确/错误"二分类模型，不是生成模型。
-    verifier = AutoModelForSequenceClassification.from_pretrained(
-        args.verifier_path, num_labels=2, torch_dtype=torch.bfloat16, attn_implementation='sdpa',
-    ).eval().to(args.verifier_device)
-    verifier_tok = AutoTokenizer.from_pretrained(args.verifier_path)
-    # 验证器要按 batch 推理，必须有 pad token 才能对齐长度。
-    if verifier_tok.pad_token is None:
-        verifier_tok.pad_token = verifier_tok.eos_token
-    if getattr(verifier.config, 'pad_token_id', None) is None:
-        verifier.config.pad_token_id = verifier_tok.pad_token_id
+    if args.verifier_url:
+        log_main(f'using verifier service at {args.verifier_url}')
+        correctness_fn = build_remote_correctness_fn(args.verifier_url, args.correct_threshold)
+    else:
+        log_main('loading verifier...')
+        # num_labels=2 —— 验证器是"正确/错误"二分类模型，不是生成模型。
+        verifier = AutoModelForSequenceClassification.from_pretrained(
+            args.verifier_path, num_labels=2, torch_dtype=torch.bfloat16, attn_implementation='sdpa',
+        ).eval().to(args.verifier_device)
+        verifier_tok = AutoTokenizer.from_pretrained(args.verifier_path)
+        # 验证器要按 batch 推理，必须有 pad token 才能对齐长度。
+        if verifier_tok.pad_token is None:
+            verifier_tok.pad_token = verifier_tok.eos_token
+        if getattr(verifier.config, 'pad_token_id', None) is None:
+            verifier.config.pad_token_id = verifier_tok.pad_token_id
+        correctness_fn = build_correctness_fn(
+            verifier, verifier_tok, args.correct_threshold, max_len=4000)
 
     policy_tok = AutoTokenizer.from_pretrained(args.model_path)
     raw_funcs = [
-        build_correctness_fn(verifier, verifier_tok, args.correct_threshold, max_len=4000),
+        correctness_fn,
         build_completeness_fn(args.min_think_chars, args.max_think_chars),
         format_compliance,
         build_length_penalty_fn(policy_tok, args.length_budget_tokens,
@@ -463,6 +561,7 @@ def main():
         # num_generations 整除，否则一组采样会被拆散到不同的优化步里。
         per_device_train_batch_size=args.per_device_train_batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
+        dataloader_num_workers=args.dataloader_num_workers,
         max_steps=args.max_steps,
         logging_steps=1,
         save_steps=args.save_steps,
@@ -474,9 +573,12 @@ def main():
         vllm_server_port=args.vllm_server_port,
         log_completions=True,  # 把生成内容存成 parquet，便于事后检查是否 reward hacking
         report_to=report_to,
+        **({'loss_type': args.loss_type} if args.loss_type else {}),
     )
 
-    if args.use_vllm:
+    # 权重同步只由主进程发起（TRL 在 is_main_process 分支里建 vLLM 客户端），
+    # 所以补丁也只打在主进程，其余 rank 连 vllm 都不必导入。
+    if args.use_vllm and IS_MAIN:
         patch_pynccl_device_index()
 
     # 【LoRA 在 RL 里的额外好处：参考模型是免费的】
@@ -507,7 +609,7 @@ def main():
 
     trainer.train()
     trainer.save_model(os.path.join(args.output_dir, args.experiment_name, 'final'))
-    print('GRPO_DONE')
+    log_main('GRPO_DONE')
 
 
 if __name__ == '__main__':
