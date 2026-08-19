@@ -8,7 +8,10 @@ set -e
 source "$(cd "$(dirname "$0")" && pwd)/env_cw.sh"
 cd "$ROOT"
 
-N_CANDIDATES="${N_CANDIDATES:-3000}"
+# 3000 候选只筛出 858 道可用题（0/4 全错占 42.5%、4/4 全对占 28.9%，两档在 GRPO 里
+# 优势恒为 0，留存率 28.6%）。v4 跑 300 优化步、num_iterations=2，即 150 个生成批次
+# x 16 题 = 2400 道不同的题；12000 候选约出 3400 题，够跑完且不必重复。约 2.2 小时。
+N_CANDIDATES="${N_CANDIDATES:-12000}"
 K="${K:-4}"
 IFS=',' read -r -a GPUS <<< "$GEN_GPUS"
 
@@ -55,7 +58,7 @@ $PY runs/scripts/prefilter_difficulty.py \
   --verifier_url "$VERIFIER_URL" \
   --seed 42 --n_eval 500 --max_answer_len 120 --concise_hint \
   --n_candidates "$N_CANDIDATES" --k "$K" \
-  --max_tokens 2048 --temperature 1.0 --correct_threshold 0.5
+  --max_tokens 2560 --temperature 1.0 --top_p 1.0 --correct_threshold 0.5
 
 kill_sessions $SESS
 echo "=== PREFILTER_CW_DONE ==="

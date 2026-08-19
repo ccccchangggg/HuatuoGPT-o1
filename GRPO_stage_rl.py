@@ -24,6 +24,7 @@ PPO 需要额外训练一个价值网络(critic)来估计基线；GRPO 改为对
   · 动态采样的分组判定改在 gather 后的全局序上做（本地切片会把组切碎，见下面注释）。
 """
 import argparse
+import dataclasses
 import json
 import os
 import random
@@ -44,6 +45,24 @@ IS_MAIN = int(os.environ.get('RANK', '0')) == 0
 def log_main(*a):
     if IS_MAIN:
         print(*a, flush=True)
+
+
+_GRPO_FIELDS = {f.name for f in dataclasses.fields(GRPOConfig)}
+
+
+def only_supported(**kw):
+    """只把当前 TRL 版本认识的字段传给 GRPOConfig。
+
+    各版本 GRPOConfig 的字段差别很大（mask_truncated_completions 是 0.18 才加的），
+    传一个不认识的键会直接 TypeError。脚本里其余地方对 vllm/trl 的命令行参数也是
+    先探测再传（见 env_cw.sh 的 supports_flag），这里沿用同一个思路——不能让一次
+    五小时的训练卡在启动阶段的一个关键字上。
+    """
+    missing = sorted(k for k in kw if k not in _GRPO_FIELDS)
+    if missing:
+        log_main(f'[warn] 当前 TRL 的 GRPOConfig 不支持 {missing}，已跳过；'
+                 f'请确认版本（本配方在 trl 1.9.2 上验证）')
+    return {k: v for k, v in kw.items() if k in _GRPO_FIELDS}
 
 # 官方 medical_o1_verifier_3B 的输入模板（与原项目 ppo_utils 中的写法保持一致）。
 # 验证器是个二分类模型：把"模型回答"和"标准答案"填进这个模板，它输出两个 logit，
@@ -403,9 +422,12 @@ def main():
     p.add_argument('--lora_r', default=16, type=int)
     p.add_argument('--lora_alpha', default=32, type=int)
     p.add_argument('--lora_target_modules', default='q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj')
-    # RL 学习率要比 SFT 低，但别低过头：首轮 5e-6 跑完 200 步，裁剪触发率 8.6e-5、
-    # KL 仅 6e-4、熵与生成长度纹丝不动 —— 策略等于被冻住，奖励曲线自然是平的。
-    # 2e-5 是在"离不稳定还有裕度"的前提下把步子迈开；仍远低于 SFT 的 1e-4。
+    # RL 学习率要比 SFT 低，但别低过头。v1(5e-6/200步) 与 v3_cw(5e-6 cosine→1e-7/100步)
+    # 两轮都把策略冻住了：v3_cw 全程学习预算 Σlr 只有 2.5e-4，经 LoRA 的 ΔW=(α/r)·B·A
+    # 折算，权重相对位移上界约 0.1%；实测 KL 6.7e-4、裁剪触发率恒为 0、熵与生成长度
+    # 纹丝不动，正确率回归斜率 −1.4e-4/步 (t=−0.51)，与"完全没训练"无法区分。
+    # 关键在于 5e-6 是全参数 RL 的量级，而 LoRA 只训练 0.5% 的参数——通行做法是取
+    # 全参最优值的约 10 倍。3e-5 把 Σlr 提到约 5e-3(×20)，是能离开冻结区的量级。
     p.add_argument('--learning_rate', default=2e-5, type=float)
     # 首轮第 29 步出现过 grad_norm 24620 / KL 6559 的单步爆炸，加裁剪兜底。
     p.add_argument('--max_grad_norm', default=1.0, type=float)
@@ -423,6 +445,14 @@ def main():
     # 下界收紧限制单步下压幅度。注意这个裁剪作用于新旧策略的概率比，不是直接裁 KL。
     p.add_argument('--epsilon', default=0.15, type=float, help='负向(下界)裁剪')
     p.add_argument('--epsilon_high', default=0.25, type=float, help='正向(上界)裁剪')
+    # 同一批 rollout 复用几次。必须 >1，Clip-Higher 才有意义：num_iterations=1 时
+    # 采样策略与更新策略是同一个，重要性比恒等于 1，epsilon/epsilon_high 永远不触发
+    # ——v3_cw 全程 clipped_ratio 恒为 0 就是这个原因。顺带摊薄生成开销。
+    p.add_argument('--num_iterations', default=1, type=int)
+    # DAPO Overlong Filtering：把因超长而被截断的样本排除出损失。
+    # 不开启时，被截断的样本会同时丢掉正确性、格式、完整性并吃满长度罚，单条约 -13 分
+    # 的摆动纯粹是"写没写完"的产物；v1/v3_cw 实测 clipped_ratio↔reward 相关 -0.54。
+    p.add_argument('--mask_truncated_completions', action='store_true')
     # 动态采样：组内奖励方差低于此值的组不参与回传
     p.add_argument('--std_threshold', default=0.01, type=float)
     # 自适应 beta：按 KL 实测值在两档之间切换
@@ -433,6 +463,8 @@ def main():
     p.add_argument('--beta_low', default=0.01, type=float)
     # 学习率调度：warmup 爬到峰值后 cosine 衰减到 min_lr
     p.add_argument('--warmup_ratio', default=0.08, type=float, help='预热步数占总步数比例(建议 5%~10%)')
+    # 别把 min_lr 设得太低：v3_cw 的 1e-7 让 cosine 在 100 步内衰减到近零，
+    # 有 44 步低于 3e-6、27 步低于 1e-6，末段基本在空转。取峰值的 1/3 左右。
     p.add_argument('--min_lr', default=1e-7, type=float)
     # 24GB 卡上策略权重已占 16.4GB，per-device batch 每加 1，logits(seq x 151936)
     # 的 fp32 中间量就多约 2.5GB —— 多卡请保持 1，靠 num_processes 放大全局 batch。
@@ -442,6 +474,11 @@ def main():
     p.add_argument('--gradient_accumulation_steps', default=4, type=int)
     p.add_argument('--max_steps', default=20, type=int)
     p.add_argument('--save_steps', default=25, type=int, help='frequent enough that a crash costs one interval, not the run')
+    # 不要设成 1。TRL 记 completions 表用的是不带 step= 的 wandb.log()，而
+    # transformers 的 WandbCallback 记标量用 wandb.log(logs, step=global_step)：
+    # 两种调用混在一起会把内部步计数器推到 global_step 前面，后续带 step= 的标量日志
+    # 因不再单调递增而被丢弃——表现就是 SwanLab 上曲线缺点、横坐标疏密不均。
+    p.add_argument('--logging_steps', default=5, type=int)
     p.add_argument('--save_total_limit', default=3, type=int)
     # ---------- 分层奖励 ----------
     # 注意：GRPO 会做组内标准化(scale_rewards='group')，所以绝对分值无意义，
@@ -451,11 +488,18 @@ def main():
     p.add_argument('--w_correct', default=10.0, type=float, help='答案正确性权重')
     p.add_argument('--w_complete', default=5.0, type=float, help='推理质量权重(建议先设 0~2 观察)')
     p.add_argument('--w_format', default=1.0, type=float, help='格式规范权重')
+    # w_length 看着小，实际不小：原始惩罚跨度是 0 ~ -cap_units，×0.5 之后它在 v3_cw 里
+    # 是仅次于正确性的第二大奖励来源(标准差贡献 1.11)，比"推理质量+格式"之和还大 1.7 倍。
+    # 长度项应当是防坍缩的护栏，不该成为一个独立的梯度方向。
     p.add_argument('--w_length', default=0.5, type=float, help='长度惩罚权重(每超 per_tokens 扣这么多)')
     p.add_argument('--correct_threshold', default=0.5, type=float,
                    help='验证器概率超过它才算答对；调高可挡掉"沾边但没答到点上"的回答')
     p.add_argument('--min_think_chars', default=200, type=int)
     p.add_argument('--max_think_chars', default=6000, type=int)
+    # 预算与 max_think_chars 都必须离长度分布的中位数远一点。v3_cw 的 1600 正好卡在
+    # 实测均值 1280 token 的上方不远处，成了工作点正中的硬悬崖：生成长度与
+    # reasoning_completeness 相关 -0.926、与 format_compliance 相关 -0.758，
+    # 也就是说这三层其实都在回答同一个问题——"有没有被截断"。
     p.add_argument('--length_budget_tokens', default=1600, type=int, help='不扣分的长度预算')
     p.add_argument('--length_per_tokens', default=100, type=int, help='每超这么多 token 扣一个单位')
     p.add_argument('--length_cap_units', default=6.0, type=float, help='惩罚单位上限，防极端值压垮整组')
@@ -563,7 +607,7 @@ def main():
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         dataloader_num_workers=args.dataloader_num_workers,
         max_steps=args.max_steps,
-        logging_steps=1,
+        logging_steps=args.logging_steps,
         save_steps=args.save_steps,
         save_total_limit=args.save_total_limit,
         bf16=True,
@@ -573,6 +617,10 @@ def main():
         vllm_server_port=args.vllm_server_port,
         log_completions=True,  # 把生成内容存成 parquet，便于事后检查是否 reward hacking
         report_to=report_to,
+        **only_supported(
+            num_iterations=args.num_iterations,
+            mask_truncated_completions=args.mask_truncated_completions,
+        ),
         **({'loss_type': args.loss_type} if args.loss_type else {}),
     )
 

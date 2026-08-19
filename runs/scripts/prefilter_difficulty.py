@@ -39,8 +39,8 @@ def score_batch(url, responses, answers, timeout=900):
         return json.loads(r.read().decode())['probs']
 
 
-def generate_shard(base_url, prompts, tag, model='default', n=1, max_tokens=2048,
-                   temperature=1.0, top_p=0.95, chunk=32):
+def generate_shard(base_url, prompts, tag, model='default', n=1, max_tokens=2560,
+                   temperature=1.0, top_p=1.0, chunk=32):
     """一个 vLLM 副本负责一片题。整片按 chunk 条一批发出去，让副本内部凑满并发。
 
     eval_checkpoints_cw.py 也用这个函数，区别只在 model 传的是 LoRA adapter 的名字。
@@ -87,8 +87,12 @@ def main():
     p.add_argument('--n_candidates', default=3000, type=int)
     # k=4 是能区分难度的下限：k=2 只能分出 0/1/2，噪声太大
     p.add_argument('--k', default=4, type=int)
-    p.add_argument('--max_tokens', default=2048, type=int)
+    # 这三项必须与训练时的采样口径一致，否则量到的难度不是训练时会遇到的难度：
+    # max_tokens 对齐 run_v3_cw.sh 的 --max_completion_length，top_p 对齐 TRL 的默认 1.0
+    # （本函数原先硬编码 0.95，比训练时的分布更窄，会把题目量得偏易）。
+    p.add_argument('--max_tokens', default=2560, type=int)
     p.add_argument('--temperature', default=1.0, type=float)
+    p.add_argument('--top_p', default=1.0, type=float)
     p.add_argument('--correct_threshold', default=0.5, type=float)
     p.add_argument('--chunk', default=32, type=int)
     args = p.parse_args()
@@ -109,7 +113,8 @@ def main():
     with ThreadPoolExecutor(max_workers=len(urls)) as ex:
         futures = [ex.submit(generate_shard, urls[i], prompts[bounds[i]:bounds[i + 1]], f'gpu{i}',
                              n=args.k, max_tokens=args.max_tokens,
-                             temperature=args.temperature, chunk=args.chunk)
+                             temperature=args.temperature, top_p=args.top_p,
+                             chunk=args.chunk)
                    for i in range(len(urls))]
         shards = [f.result() for f in futures]
     texts = [t for shard in shards for t in shard]
