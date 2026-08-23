@@ -405,7 +405,7 @@ def main():
     p.add_argument('--data_path', required=True)
     p.add_argument('--output_dir', default='./ckpts/grpo')
     p.add_argument('--experiment_name', default='grpo_lora_p0')
-    p.add_argument('--swanlab_project', default='HuatuoGPT-o1')
+    p.add_argument('--swanlab_project', default='HuatuoGPT-o1-Qwen3')
     # ---------- 数据 ----------
     p.add_argument('--n_train', default=100, type=int)
     # 留出一批训练中完全不用的题目。GRPO 很容易 reward hacking（学会骗验证器而非
@@ -524,7 +524,7 @@ def main():
     try:
         import swanlab
         if IS_MAIN:
-            swanlab.init(project=args.swanlab_project, experiment_name=args.experiment_name,
+            swanlab.init(project=args.swanlab_project, workspace="LiuC", experiment_name=args.experiment_name,
                          config=vars(args))
             swanlab.sync_wandb()
         report_to = 'wandb'

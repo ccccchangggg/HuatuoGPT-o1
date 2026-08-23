@@ -16,9 +16,9 @@
 # TP=2 后权重每卡 8.2GB，两卡 KV 合计约 26GB ≈ 180k token ≈ 并发 64+。
 
 # ---------- 路径（换机器时改这里）----------
-export ROOT="${ROOT:-/data/liuchang25/learn2026/HuatuoGPT-o1}"
-export ENVDIR="${ENVDIR:-/data/liuchang25/miniforge3/envs/grpo2}"
-export LOGDIR="${LOGDIR:-/data/liuchang25/logs}"
+export ROOT="${ROOT:-/data4/DATA/chengwei/lc/HuatuoGPT-o1}"
+export ENVDIR="${ENVDIR:-/data4/DATA/chengwei/lc/envs/grpo2}"
+export LOGDIR="${LOGDIR:-/data4/DATA/chengwei/lc/logs}"
 export PY="$ENVDIR/bin/python"
 export MODEL="${MODEL:-$ROOT/models/Qwen3-8B}"
 export VERIFIER="${VERIFIER:-$ROOT/models/medical_o1_verifier_3B}"
@@ -61,6 +61,11 @@ export WANDB_MODE="${WANDB_MODE:-offline}"
 export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
 export HF_HOME="${HF_HOME:-$(dirname "$ROOT")/.cache/huggingface}"
 # Ada 支持 fp8 KV，能让 24GB 卡的 KV 容量翻倍。若 vLLM 报不支持就设成 auto。
+export VLLM_CACHE_ROOT="/data4/DATA/chengwei/lc/.cache/vllm"
+export WANDB_DIR="/data4/DATA/chengwei/lc/wandb_home"
+export XDG_CACHE_HOME="/data4/DATA/chengwei/lc/.cache/xdg"
+export TORCHINDUCTOR_CACHE_DIR="/data4/DATA/chengwei/lc/.cache/torchinductor"
+export SWANLAB_API_KEY="${SWANLAB_API_KEY:-}"
 export KV_DTYPE="${KV_DTYPE:-auto}"
 
 mkdir -p "$LOGDIR"

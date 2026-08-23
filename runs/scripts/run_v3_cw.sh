@@ -28,7 +28,7 @@ set -e
 source "$(cd "$(dirname "$0")" && pwd)/env_cw.sh"
 cd "$ROOT"
 
-EXP="${EXP:-grpo_lora_v4}"
+EXP="${EXP:-grpo_lora_v4_r2}"
 # 300 步：16 题/步 x 300 = 4800 次抽题。100 步在 RL 里本来就偏小，而且 cosine
 # 需要足够长度才不会一上来就衰减掉。
 MAX_STEPS="${MAX_STEPS:-300}"
@@ -71,7 +71,7 @@ wait_health "http://127.0.0.1:$VERIFIER_PORT/health" v3cw_verifier 60
 # ---------- 2. 生成服务 ----------
 # vllm 需要 conda 环境自己的 lib（ICU 与系统 libstdc++ 冲突）
 VS="$ENVDIR/bin/trl vllm-serve"
-VARGS="--model $MODEL --port $VLLM_PORT --gpu_memory_utilization 0.90 --max_model_len 4096"
+VARGS="--model $MODEL --port $VLLM_PORT --gpu_memory_utilization 0.75 --max_model_len 4096"
 VARGS="$VARGS --tensor_parallel_size $VLLM_TP"
 # 下面几个开关不是所有 TRL 版本都有，先探测再传，免得一启动就因未知参数退出。
 # 注意要写成 if：在 set -e 下，`a && b` 整体为假会直接终止脚本。
@@ -88,7 +88,7 @@ fi
 echo "=== 启动 vLLM 生成服务 (GPU $VLLM_GPUS) ==="
 echo "    $VARGS"
 tmux new-session -d -s v3cw_vllm \
-  "cd $ROOT && export LD_LIBRARY_PATH=$ENVDIR/lib && export CUDA_VISIBLE_DEVICES=$VLLM_GPUS && \
+  "cd $ROOT && export LD_LIBRARY_PATH=$ENVDIR/lib && export CUDA_VISIBLE_DEVICES=$VLLM_GPUS && export VLLM_HOST_IP=127.0.0.1 && \
    export NCCL_P2P_LEVEL=$NCCL_P2P_LEVEL NCCL_IB_DISABLE=$NCCL_IB_DISABLE && \
    $VS $VARGS > $LOGDIR/v3cw_vllm.log 2>&1"
 wait_health "http://127.0.0.1:$VLLM_PORT/health/" v3cw_vllm 180
