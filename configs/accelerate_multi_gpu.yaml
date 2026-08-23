@@ -1,0 +1,24 @@
+# 4 卡数据并行（DDP），GRPO+LoRA 专用。
+#
+# 为什么不是 DeepSpeed：LoRA r=16 在 7 个线性层 x 36 层只有 43.6M 可训练参数，
+# 每步 all-reduce 仅约 87MB，PCIe 完全吃得下。ZeRO 存在的意义是切分优化器态/权重，
+# 而这里优化器态只有 ~350MB，需要切的是那 16.4GB 冻结权重 —— ZeRO-3 为此要在每次
+# 前向 all-gather 一遍，本项目 SFT 阶段实测比 ZeRO-2 慢 20%，跨 NUMA 只会更差。
+#
+# 进程数在命令行用 --num_processes 覆盖，卡的选择用 CUDA_VISIBLE_DEVICES。
+compute_environment: LOCAL_MACHINE
+debug: false
+distributed_type: MULTI_GPU
+downcast_bf16: 'no'
+enable_cpu_affinity: false
+machine_rank: 0
+main_training_function: main
+mixed_precision: bf16
+num_machines: 1
+num_processes: 4
+rdzv_backend: static
+same_network: true
+tpu_env: []
+tpu_use_cluster: false
+tpu_use_sudo: false
+use_cpu: false
